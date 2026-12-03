@@ -12,6 +12,7 @@ from aioslimproto.models import VisualisationType as SlimVisualisationType
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     IdentifierType,
     MediaType,
     PlaybackState,
@@ -22,23 +23,27 @@ from music_assistant_models.enums import (
 from music_assistant_models.errors import MusicAssistantError
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
     CONF_ENTRY_SYNC_ADJUST,
+    CONF_SYNC_ADJUST,
     VERBOSE_LOG_LEVEL,
+    PlaybackQuality,
 )
 from music_assistant.helpers.audio import get_mime_type
-from music_assistant.helpers.player import served_duration
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.player_state import POSITION_JUMP_THRESHOLD
+from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from music_assistant.providers.sendspin.bridge_manager import evaluate_bridge_of
 
 from .constants import (
     CONF_ENTRY_DISPLAY,
     CONF_ENTRY_VISUALIZATION,
+    CONF_STORED_POWER,
     CONF_STORED_VOLUME,
+    LOW_SAMPLE_RATES,
     REPEATMODE_BY_LMS_VALUE,
     REPEATMODE_MAP,
+    SAMPLE_RATES,
     STATE_MAP,
 )
 
@@ -83,6 +88,8 @@ class SqueezelitePlayer(PlayerProtocol):
 
     # the Sendspin bridge of this player while it has one, set by that bridge
     sendspin_bridge: SendspinSqueezeliteBridge | None = None
+    # set once the player is set up: a state reported before that is not saved
+    _power_tracking: bool = False
 
     def __init__(
         self,
@@ -111,12 +118,33 @@ class SqueezelitePlayer(PlayerProtocol):
         else:
             self._attr_supported_features.add(PlayerFeature.POWER)
         max_sr = int(self.client.max_sample_rate)
-        self._attr_supported_sample_rates = [
-            (sr, bd)
-            for sr in (44100, 48000, 88200, 96000, 176400, 192000)
-            if sr <= max_sr
-            for bd in (16, 24)
+        # the lower rates only for a player that cannot play 44.1 kHz: every other player
+        # keeps getting lower rate sources resampled to 44.1 kHz and up
+        sample_rates = SAMPLE_RATES if max_sr >= 44100 else LOW_SAMPLE_RATES
+        self._sample_rates = tuple(sr for sr in sample_rates if sr <= max_sr)
+
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return WAV, FLAC and MP3 in 16 and 24 bit, up to the highest sample rate of the player."""
+        return [
+            PlayableFormat(codec, self._sample_rates, (16, 24))
+            for codec in (ContentType.WAV, ContentType.FLAC, ContentType.MP3)
         ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the sample rates the player plays."""
+        return True
+
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
@@ -159,6 +187,9 @@ class SqueezelitePlayer(PlayerProtocol):
         # carries a volume from the legacy cache over before that entry expires; only after the
         # attach, which creates the record of a new protocol
         self._store_volume()
+        # its power state was restored on connect, by the provider's _get_initial_power; from
+        # here on a change is kept for the next connect
+        self._power_tracking = PlayerFeature.POWER in self.supported_features
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the player."""
@@ -188,8 +219,11 @@ class SqueezelitePlayer(PlayerProtocol):
             CONF_ENTRY_SYNC_ADJUST,
             CONF_ENTRY_DISPLAY,
             CONF_ENTRY_VISUALIZATION,
-            CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
         ]
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter offers for a player playing through Squeezelite."""
+        return [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
 
     async def volume_set(self, volume_level: int) -> None:
         """Handle VOLUME_SET command on the player."""
@@ -300,7 +334,12 @@ class SqueezelitePlayer(PlayerProtocol):
         # Update player state from slim player
         self._attr_available = self.client.connected
         self._attr_name = self.client.name
+        was_powered = self._attr_powered
         self._attr_powered = self.client.powered
+        if self._power_tracking and self.client.connected and self._attr_powered != was_powered:
+            self.mass.config.set_protocol_value(
+                self.protocol_id, CONF_STORED_POWER, self._attr_powered
+            )
         old_state = self._attr_playback_state
         self._attr_playback_state = STATE_MAP[self.client.state]
         self._attr_volume_level = self.client.volume_level
@@ -350,6 +389,8 @@ class SqueezelitePlayer(PlayerProtocol):
     ) -> None:
         """Handle playback of an url on the slimproto player."""
         mime_type = get_mime_type(url.rsplit(".", maxsplit=1)[-1].split("?", maxsplit=1)[0])
+        # the whole track, to match the position in the track that is reported
+        duration = media.duration or media.stream_duration
         # MediaMetadata has no source and queue item ids; they ride along so
         # current_media can be restored from the client
         metadata = cast(
@@ -360,20 +401,24 @@ class SqueezelitePlayer(PlayerProtocol):
                 "album": media.album,
                 "artist": media.artist,
                 "image_url": media.image_url,
-                "duration": served_duration(media, url),
+                "duration": None if duration is None else round(duration),
                 "source_id": media.source_id,
                 "queue_item_id": media.queue_item_id,
             },
         )
         queue = self.mass.player_queues.get(media.source_id) if media.source_id else None
-        # live streams and announcements start on a smaller buffer (KB, tenths of a second) to cut
-        # latency; a short announcement would never fill the default 2 second output buffer
+        # live streams and announcements start on a smaller output buffer (tenths of a second)
+        # to cut latency; a short announcement would never fill the default 2 second one
         low_latency_stream = media.media_type in (
             MediaType.AUDIO_SOURCE,
             MediaType.RADIO,
             MediaType.ANNOUNCEMENT,
         )
-        stream_threshold, output_threshold = (64, 1) if low_latency_stream else (200, 20)
+        output_threshold = 1 if low_latency_stream else 20
+        # the stream buffer (KB) has to fill from the audio a stream hands over at once when
+        # it starts (STREAM_HEAD_START), also for a quiet passage in FLAC, or the player only
+        # starts seconds later
+        stream_threshold = 64
         await self.client.play_url(
             url=url,
             mime_type=mime_type,
@@ -628,6 +673,15 @@ class SqueezelitePlayer(PlayerProtocol):
         quality = {"samplerate": str(output_format.sample_rate)}
         if output_format.content_type.is_lossless():
             quality["samplesize"] = str(output_format.bit_depth)
+        # the codec and bitrate are those of the source, as LMS shows them
+        source = streamdetails.audio_format
+        codec = (
+            source.codec_type if source.codec_type != ContentType.UNKNOWN else source.content_type
+        )
+        if codec != ContentType.UNKNOWN:
+            quality["type"] = codec.value
+        if source.bit_rate:
+            quality["bitrate"] = f"{source.bit_rate}kbps"
         # the update replaces all metadata of the stream
         self.mass.create_task(
             self.client.update_metadata(cast("MediaMetadata", {**metadata, **quality}))

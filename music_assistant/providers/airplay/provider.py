@@ -68,12 +68,14 @@ from .constants import (
 from .control_player import AirPlayControlPlayer
 from .dashboard import AirPlayDashboards
 from .helpers import (
-    CLI_CLOCK_OFFSET_NS,
     SetKind,
     SetMembership,
+    cli_clock_args,
     convert_airplay_volume,
     get_cli_binary,
     get_model_info,
+    get_protocol_id,
+    is_airplay_record_of,
     is_apple_device,
     parse_set_membership,
     probe_audio_formats,
@@ -83,6 +85,8 @@ from .sendspin_bridge import SendspinBridgeManager
 from .speaker import AirPlaySpeaker
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from music_assistant_models.config_entries import ProviderConfig
 
 # Marker the `cliairplay --ptp-daemon` process prints once it has bound the
@@ -125,6 +129,8 @@ class AirPlayProvider(PlayerProvider):
     _ptp_daemon_warn_window_start: float | None = None
     _ptp_daemon_warns_in_window: int = 0
     _ptp_daemon_warns_suppressed: int = 0
+    _unsub_timeline_rate: Callable[[], None] | None = None
+    _ptp_daemon_restart_task: asyncio.Task[None] | None = None
 
     @property
     def bridge_manager(self) -> SendspinBridgeManager:
@@ -203,8 +209,19 @@ class AirPlayProvider(PlayerProvider):
             exit_task.cancel()
             await asyncio.gather(ready_task, exit_task, return_exceptions=True)
 
-    def handle_remote_command(self, player: AirPlayPlayer, command: AirPlayRemoteCommand) -> None:
-        """Dispatch a transport command received from an AirPlay receiver."""
+    def handle_remote_command(
+        self,
+        player: AirPlayPlayer,
+        command: AirPlayRemoteCommand,
+        interval_ms: int | None = None,
+    ) -> None:
+        """
+        Dispatch a transport command received from an AirPlay receiver.
+
+        :param player: The player whose receiver sent the command.
+        :param command: The command received.
+        :param interval_ms: The distance of a skip, in milliseconds; negative skips back.
+        """
         # a speaker of a set controls its set
         if (owner := player.owner) is None:
             return
@@ -214,20 +231,28 @@ class AirPlayProvider(PlayerProvider):
         )
         if player_id is None:
             return
+        # Some receivers echo play (or play/pause) as confirmation of a command from MA,
+        # also while MA's own stream to them is still starting.
+        stream = player.stream
+        stream_starting = stream is not None and stream.running and stream.start_pending
         match command:
             case AirPlayRemoteCommand.PLAY:
-                # Some receivers echo play as confirmation of a command from MA.
-                if player.playback_state != PlaybackState.PLAYING:
+                if player.playback_state != PlaybackState.PLAYING and not stream_starting:
                     self.mass.create_task(self.mass.players.cmd_play(player_id))
             case AirPlayRemoteCommand.PAUSE:
                 if player.playback_state == PlaybackState.PLAYING:
                     self.mass.create_task(self.mass.players.cmd_pause(player_id))
             case AirPlayRemoteCommand.PLAY_PAUSE:
-                self.mass.create_task(self.mass.players.cmd_play_pause(player_id))
+                if not stream_starting:
+                    self.mass.create_task(self.mass.players.cmd_play_pause(player_id))
             case AirPlayRemoteCommand.NEXT:
                 self.mass.create_task(self.mass.players.cmd_next_track(player_id))
             case AirPlayRemoteCommand.PREVIOUS:
                 self.mass.create_task(self.mass.players.cmd_previous_track(player_id))
+            case AirPlayRemoteCommand.SKIP if interval_ms:
+                self.mass.create_task(
+                    self.mass.players.cmd_skip(player_id, round(interval_ms / 1000))
+                )
 
     def get_set_carrier(self, set_id: str) -> AirPlayPlayer | None:
         """
@@ -342,11 +367,11 @@ class AirPlayProvider(PlayerProvider):
         self._pair_records: dict[str, dict[str, AsyncServiceInfo]] = {}
         self._pair_carriers: dict[str, str] = {}
         # Shared audible instants for in-flight announcements, keyed by
-        # (group-or-leader player id, render key) -> unix ms. The controller
+        # (group player id, render key) -> unix ms. The controller
         # forwards a group-entity announcement to every member concurrently;
         # each call arms its own member and reuses the instant the first call
-        # planned, so all rooms render the clip in sync (managed by
-        # announce.py, pruned as plans pass).
+        # planned, so all rooms render the clip in sync (see
+        # shared_announcement_instant, pruned as plans pass).
         self._announce_plans: dict[tuple[str, str], int] = {}
 
         # Initialize Sendspin bridge manager for protocol linking
@@ -370,6 +395,11 @@ class AirPlayProvider(PlayerProvider):
         # AirPlay 2 streams attach to it (--ptp-shared) so multi-room sync groups
         # lock to a single grandmaster while UDP 319/320 is bound only once.
         await self._start_ptp_daemon()
+        # The daemon is restarted on a new rate of the timeline; a stream cannot
+        # follow one, so the rate waits until none runs.
+        self._unsub_timeline_rate = self.mass.timeline_clock.add_rate_listener(
+            self._on_timeline_rate_changed, pinned=self._has_running_streams
+        )
 
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
         """Handle logic when the config is updated."""
@@ -404,11 +434,11 @@ class AirPlayProvider(PlayerProvider):
         elif "@" in info.name:
             raw_id, display_name = info.name.split(".")[0].split("@", 1)
         elif deviceid := info.decoded_properties.get("deviceid"):
-            raw_id = deviceid.replace(":", "")
+            raw_id = deviceid
             display_name = info.name.split(".")[0]
         else:
             return
-        protocol_id = f"ap{raw_id.lower()}"
+        protocol_id = get_protocol_id(raw_id)
         if pair_id := self._note_pair_record(protocol_id, info):
             await self._replay_pair_records(pair_id, protocol_id)
         if (membership := self._membership_of(protocol_id, info)) and membership.position == 0:
@@ -461,10 +491,16 @@ class AirPlayProvider(PlayerProvider):
         bridge_manager = getattr(self, "_bridge_manager", None)
         if bridge_manager:
             await bridge_manager.close()
+        if self._unsub_timeline_rate is not None:
+            self._unsub_timeline_rate()
+            self._unsub_timeline_rate = None
         # terminate the shared PTP clock daemon
         self._ptp_daemon_stop_requested = True
         if self._ptp_daemon_ready is not None:
             self._ptp_daemon_ready.clear()
+        if (restart_task := self._ptp_daemon_restart_task) is not None:
+            # it stops at the flag, and closes a daemon it spawned meanwhile
+            await asyncio.wait([restart_task])
         ptp_stdout_task = self._ptp_daemon_stdout_task
         if ptp_stdout_task and not ptp_stdout_task.done():
             ptp_stdout_task.cancel()
@@ -574,6 +610,14 @@ class AirPlayProvider(PlayerProvider):
             airplay_discovery_info = await self.mass.discovery.async_find_mdns_service(
                 AIRPLAY_DISCOVERY_TYPE, display_name, timeout=10.0
             )
+            # the name can belong to another device: mDNS renames the instance of a device
+            # that advertises a name already taken, but not the name in its RAOP record
+            if airplay_discovery_info is None or not is_airplay_record_of(
+                airplay_discovery_info, protocol_id
+            ):
+                airplay_discovery_info = await self._find_cached_service(
+                    AIRPLAY_DISCOVERY_TYPE, lambda info: is_airplay_record_of(info, protocol_id)
+                )
         else:
             # AirPlay service discovered - try to also find the RAOP service
             self.logger.debug("Discovered AirPlay service for %s", display_name)
@@ -943,6 +987,8 @@ class AirPlayProvider(PlayerProvider):
         # whether the set needs a password depends on its speakers
         airplay_set.update_state()
         airplay_set.report_speakers()
+        if isinstance(airplay_set, AirPlayControlPlayer):
+            airplay_set.on_speakers_changed()
         self._bridge_manager.update_endpoints(airplay_set.protocol_id)
 
     @staticmethod
@@ -1114,6 +1160,17 @@ class AirPlayProvider(PlayerProvider):
         player_addresses: set[str],
     ) -> AsyncServiceInfo | None:
         """Find a cached mDNS service sharing an address with the AirPlay endpoint."""
+        return await self._find_cached_service(
+            service_type,
+            lambda info: not player_addresses.isdisjoint(info.parsed_addresses()),
+        )
+
+    async def _find_cached_service(
+        self,
+        service_type: str,
+        matches: Callable[[AsyncServiceInfo], bool],
+    ) -> AsyncServiceInfo | None:
+        """Find a cached mDNS service of the given type that the predicate accepts."""
         service_type_lower = service_type.lower()
         for mdns_name in set(self.mass.discovery.aiozc.zeroconf.cache.cache):
             if service_type_lower not in mdns_name or mdns_name == service_type_lower:
@@ -1124,7 +1181,7 @@ class AirPlayProvider(PlayerProvider):
                 3000,
             ):
                 continue
-            if not player_addresses.isdisjoint(discovery_info.parsed_addresses()):
+            if matches(discovery_info):
                 return discovery_info
         return None
 
@@ -1244,17 +1301,14 @@ class AirPlayProvider(PlayerProvider):
         # Advertise the same grandmaster identity as the per-stream sessions
         # (which derive their PTP clock id from --dacp), so receivers see one
         # consistent clock whether the daemon or an in-process engine serves it.
-        args = [
-            cli_binary,
-            "--ptp-daemon",
-            "--dacp",
-            self.dacp_id,
-            "--clock-offset-ns",
-            str(CLI_CLOCK_OFFSET_NS),
-        ]
+        args = [cli_binary, "--ptp-daemon", "--dacp", self.dacp_id]
         if_arg = await self.mass.streams.get_source_ip()
         if if_arg:
             args += ["--if", if_arg]
+        # Read after the last await before the spawn. A new rate while the daemon spawns
+        # finds no daemon to restart, so the timeline is checked again once it runs.
+        clock_args = cli_clock_args(self.mass.timeline_clock)
+        args += clock_args
         # The daemon runs quiet by default: its per-packet PTP tracing
         # (Announce/Sync/Delay_Req, ~10 lines/s) needs BOTH verbose logging and
         # the dedicated opt-in, so ordinary verbose sessions are not flooded
@@ -1276,11 +1330,17 @@ class AirPlayProvider(PlayerProvider):
             self._ptp_daemon_ready.clear()
         self._reset_ptp_daemon_warn_budget()
         await daemon.start()
+        if self._ptp_daemon_stop_requested:
+            # the provider was unloaded while the daemon spawned
+            await daemon.close()
+            return
         self._ptp_daemon = daemon
         self._ptp_daemon_started = time.monotonic()
         daemon.attach_stderr_reader(self.mass.create_task(self._ptp_daemon_stderr_reader(daemon)))
         self._ptp_daemon_stdout_task = self.mass.create_task(self._ptp_daemon_stdout_reader(daemon))
         self.mass.create_task(self._ptp_daemon_monitor(daemon))
+        if cli_clock_args(self.mass.timeline_clock) != clock_args:
+            await self._restart_ptp_daemon()
 
     async def _ptp_daemon_stderr_reader(self, daemon: AsyncProcess) -> None:
         """Forward PTP daemon stderr output to the debug log."""
@@ -1411,6 +1471,34 @@ class AirPlayProvider(PlayerProvider):
             returncode,
         )
 
+    def _on_timeline_rate_changed(self) -> None:
+        """Put the shared PTP clock daemon on the new rate of the timeline."""
+        self._ptp_daemon_restart_task = self.mass.create_task(self._restart_ptp_daemon())
+
+    async def _restart_ptp_daemon(self) -> None:
+        """Restart a running shared PTP clock daemon, so it runs on the current timeline."""
+        if (daemon := self._ptp_daemon) is None or self._ptp_daemon_stop_requested:
+            return
+        # Detached first, so its monitor takes this exit for a wanted one, and with
+        # readiness dropped, so no stream attaches to it on its way out.
+        self._ptp_daemon = None
+        if self._ptp_daemon_ready is not None:
+            self._ptp_daemon_ready.clear()
+        if (stdout_task := self._ptp_daemon_stdout_task) and not stdout_task.done():
+            stdout_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await stdout_task
+        await daemon.close()
+        if not self._ptp_daemon_stop_requested:
+            await self._start_ptp_daemon()
+
+    def _has_running_streams(self) -> bool:
+        """Return whether a cliairplay stream process runs."""
+        return any(
+            player.stream is not None and player.stream.running
+            for player in [*self.get_players(), *self._speakers.values()]
+        )
+
     async def _handle_dacp_request(  # noqa: C901, PLR0912, PLR0915
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -1516,8 +1604,8 @@ class AirPlayProvider(PlayerProvider):
             elif "dmcp.device-volume=" in path and not player.ignore_volume_reports:
                 # This is a bit annoying as this can be either the device confirming a new volume
                 # we've sent or the device requesting a new volume itself.
-                # In case of a small rounding difference, we ignore this,
-                # to prevent an endless pingpong of volume changes
+                # The player hands a new level back exactly as reported, so it cannot start
+                # a pingpong of volume changes
                 airplay_volume = float(path.split("dmcp.device-volume=", 1)[-1])
                 if airplay_volume <= AIRPLAY_VOLUME_MUTE:
                     player._attr_volume_muted = True
@@ -1533,7 +1621,7 @@ class AirPlayProvider(PlayerProvider):
                                 player.stream.send_cli_command(f"VOLUME={player.volume_level or 0}")
                             )
                     volume = convert_airplay_volume(airplay_volume)
-                    player.update_volume_from_device(volume)
+                    player.update_volume_from_device(volume, airplay_volume)
             elif "dmcp.volume=" in path:
                 # volume change request from device (e.g. volume buttons)
                 volume = int(path.split("dmcp.volume=", 1)[-1])
@@ -1616,9 +1704,9 @@ class AirPlayProvider(PlayerProvider):
 
         Those releases marked a player whenever the binary reported an auth-shaped
         rejection, without separating a password challenge from a device that
-        refused the handshake outright. The refusals put players that have no
-        password at all into a setup flow only a password could leave, so the
-        verdicts are dropped and left to be earned again on the next connect.
+        refused the handshake or the pairing attempt. The refusals put players that
+        have no password at all into a setup flow only a password could leave, so
+        the verdicts are dropped and left to be earned again on the next connect.
         """
         if self.mass.config.get_raw_provider_config_value(
             self.instance_id, CONF_PASSWORD_MARKERS_REVIEWED, False

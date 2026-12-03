@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import pathlib
 import socket
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import pytest
 from music_assistant_models.errors import SetupFailedError
+from zeroconf import InterfaceChoice
 
-from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS
+from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS, CONF_ZEROCONF_INTERFACES
+from music_assistant.controllers.webserver.controller import CONF_SERVER_NAME
+from music_assistant.providers.sendspin import provider as provider_module
 from music_assistant.providers.sendspin.constants import DEFAULT_SERVER_PORT
 from music_assistant.providers.sendspin.provider import SendspinProvider
 from music_assistant.testing import bound_sendspin_port, full_mass_context
@@ -30,6 +35,42 @@ def _make_provider(start_server: AsyncMock) -> tuple[SendspinProvider, MagicMock
     provider.server_api = server_api
     provider._remove_orphan_virtual_player_configs = AsyncMock()  # type: ignore[method-assign]
     return provider, mass, server_api
+
+
+async def test_the_server_runs_on_the_timeline_clock(tmp_path: pathlib.Path) -> None:
+    """The Sendspin server timestamps on the clock every audio timeline of the server shares."""
+    provider = MagicMock()
+    provider.mass.storage_path = str(tmp_path)
+    provider.calibration = AsyncMock()
+
+    with (
+        patch.object(provider_module, "get_or_create_server_identity", MagicMock()),
+        patch("aiosendspin.noise.trust_store.FileServerPairingStore.open", AsyncMock()),
+        patch.object(provider_module, "_evict_stale_pairings", AsyncMock(return_value=(0, 0))),
+        patch.object(provider_module, "SendspinServer", MagicMock()) as server_cls,
+        patch.object(provider_module, "is_port_in_use", AsyncMock(return_value=False)),
+    ):
+        await SendspinProvider.handle_async_init(provider)
+
+    clock = provider.mass.timeline_clock
+    assert server_cls.call_args.kwargs["clock"] is clock
+    # holding the rate of that clock while it streams, until the provider unloads
+    clock.add_rate_listener.assert_called_once_with(pinned=provider._streams_audio)
+    assert clock.add_rate_listener.return_value in provider.unregister_cbs
+
+
+def test_a_streaming_group_pins_the_rate_of_the_timeline_clock() -> None:
+    """The rate of the timeline clock waits while any group of the server has a stream."""
+    provider = MagicMock()
+    idle = MagicMock()
+    idle.group.has_active_stream = False
+    streaming = MagicMock()
+    streaming.group.has_active_stream = True
+
+    provider.server_api.clients = [idle, idle]
+    assert not SendspinProvider._streams_audio(provider)
+    provider.server_api.clients = [idle, streaming]
+    assert SendspinProvider._streams_audio(provider)
 
 
 async def test_server_start_failure_unloads_with_error() -> None:
@@ -70,6 +111,57 @@ async def test_server_start_success_connects_manual_clients() -> None:
     mass.call_later.assert_not_called()
     server_api.connect_to_client.assert_called_once()
     server_api.close.assert_awaited_once()
+
+
+async def test_server_rename_reaches_the_sendspin_server(tmp_path: pathlib.Path) -> None:
+    """Renaming the Music Assistant server renames the running Sendspin server."""
+    async with full_mass_context(tmp_path) as mass:
+        sendspin = mass.get_provider("sendspin")
+        assert isinstance(sendspin, SendspinProvider)
+
+        await mass.config.save_core_config("webserver", {CONF_SERVER_NAME: "Kitchen"})
+
+        async with asyncio.timeout(5):
+            while sendspin.server_api.name != "Kitchen":
+                await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize(
+    ("setting", "bind_ip", "zc_interfaces", "lookups", "expected"),
+    [
+        (
+            "all",
+            "0.0.0.0",
+            ["192.168.1.50", "fd00::5%3", "10.0.0.2"],
+            [call(True)],
+            ["192.168.1.50", "10.0.0.2"],
+        ),
+        ("default", "0.0.0.0", InterfaceChoice.Default, [call(False)], None),
+        ("default", "192.168.1.50", ["192.168.1.50", "10.0.0.2"], [], None),
+    ],
+)
+async def test_zeroconf_interfaces_follow_the_core_setting(
+    setting: str,
+    bind_ip: str,
+    zc_interfaces: list[str] | InterfaceChoice,
+    lookups: list[object],
+    expected: list[str] | None,
+) -> None:
+    """The Sendspin mDNS runs on the IPv4 interfaces the core setting picks unless bound to one IP."""
+    provider, mass, server_api = _make_provider(AsyncMock())
+    mass.streams.bind_ip = bind_ip
+    mass.config.get_raw_core_config_value = MagicMock(
+        side_effect=lambda domain, key, default=None: (
+            setting if (domain, key) == ("discovery", CONF_ZEROCONF_INTERFACES) else default
+        )
+    )
+    zc_args = MagicMock(return_value={"interfaces": zc_interfaces})
+
+    with patch.object(provider_module, "get_zeroconf_args", zc_args):
+        await provider.loaded_in_mass()
+
+    assert zc_args.call_args_list == lookups
+    assert server_api.start_server.call_args.kwargs["zeroconf_interfaces"] == expected
 
 
 async def test_full_boot_does_not_depend_on_the_default_sendspin_port(

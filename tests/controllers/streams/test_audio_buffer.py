@@ -737,6 +737,30 @@ async def test_get_buffer_still_starts_analysis_for_track() -> None:
 
 
 @pytest.mark.parametrize(
+    ("media_type", "analyzed"),
+    [
+        (MediaType.PODCAST_EPISODE, True),
+        (MediaType.AUDIOBOOK, True),
+        (MediaType.RADIO, True),
+        (MediaType.TRACK, False),
+    ],
+)
+async def test_get_buffer_analyses_a_start_in_the_middle_only_for_radio_and_spoken_word(
+    media_type: MediaType, analyzed: bool
+) -> None:
+    """Radio, episodes and audiobooks are analysed from any start; a track only from its start."""
+    mass, start_analysis, scheduled_tasks = _make_mass_for_get_buffer()
+    streamdetails = _make_stream_details(media_type, duration=3600, allow_seek=True)
+
+    buffer = await AudioBuffer.get_buffer(mass, streamdetails, 1_800_000, reason="test")
+    try:
+        await asyncio.gather(*scheduled_tasks)
+        assert start_analysis.await_count == int(analyzed)
+    finally:
+        await buffer.clear()
+
+
+@pytest.mark.parametrize(
     ("reason", "seek_position_ms", "slots", "expected"),
     [
         ("prepare", 264_000, 1, REALTIME_COLD_START_BANK),
@@ -833,10 +857,8 @@ async def test_get_buffer_releases_a_slot_limited_producer_before_replacing_it(
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     streamdetails.buffer = stale_buffer
-    # the producer is still charging a source slot and the consumer is active right now,
-    # so the 30s inactivity heuristic must not be what decides this
+    # the producer is still charging a source slot
     assert stale_buffer.is_buffering
-    assert time.time() - stale_buffer._last_access_time < 30
 
     # a forward seek far past the buffered window can not be served by this buffer
     assert not stale_buffer.is_valid((SEEK_WAIT_THRESHOLD + 60) * 1000)
@@ -1578,7 +1600,7 @@ async def mass_minimal(mass_minimal: MusicAssistant) -> MusicAssistant:
         wants_audio=lambda _queue_item: True,
         audio_in_scope=lambda _queue_item, _audio_buffer: True,
         queue_data_or_none=lambda _queue_id: None,
-        has_paused_stream_slot_holder=lambda _provider_instance, _queue_id: False,
+        has_stream_slot_to_take_over=lambda _provider_instance, _queue_id: False,
         refuse_held_stream_slot=lambda _provider_instance, _queue_id: None,
         report_source_failure=lambda _queue_item, _session_id: False,
     )

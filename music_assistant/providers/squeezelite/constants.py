@@ -15,11 +15,17 @@ DEFAULT_SLIMPROTO_PORT = 3483
 CONF_DISPLAY = "display"
 CONF_VISUALIZATION = "visualization"
 CONF_STORED_VOLUME = "stored_volume"
+CONF_STORED_POWER = "stored_power"
 # category for caching previous player state (bumped to invalidate old format)
 CACHE_CATEGORY_PREV_STATE = 1
 
 DEFAULT_PLAYER_VOLUME = 20
 DEFAULT_VISUALIZATION = SlimVisualisationType.NONE
+
+# Sample rates offered to a player, up to the MaxSampleRate it reports: 44.1 kHz and up, or the
+# lower rates of slimproto's strm command for a player that cannot play 44.1 kHz.
+SAMPLE_RATES = (44100, 48000, 88200, 96000, 176400, 192000)
+LOW_SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000)
 
 STATE_MAP = {
     SlimPlayerState.BUFFERING: PlaybackState.PLAYING,

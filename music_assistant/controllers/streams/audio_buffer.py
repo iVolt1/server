@@ -74,9 +74,26 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_buffer")
 # Callback signature for cancel observers: invoked when the buffer is cancelled/cleared.
 CancelCallback = Callable[[], None]
 
+# Media types whose audio is analysed from any start position: any ten minutes of them tell
+# their loudness about as well as the whole. Other items are only analysed from their start.
+ANALYZED_FROM_ANY_POSITION: Final = frozenset(
+    {MediaType.RADIO, MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK}
+)
+
 # Maximum seconds to wait for the first playable audio, on top of any time the producer
 # is allowed to spend waiting for a provider source-stream slot.
 BUFFER_READY_TIMEOUT: Final[int] = 15
+
+
+def read_position_ms(seek_position_ms: int, exact_seek: bool) -> int:
+    """
+    Return the position a buffer is read from for a stream that seeks into it.
+
+    :param seek_position_ms: The position the stream asks for in milliseconds.
+    :param exact_seek: Preserve millisecond precision instead of quantizing to 100 ms.
+    """
+    # align regular user seeks to 100ms steps to avoid rounding issues
+    return seek_position_ms if exact_seek else (seek_position_ms // 100) * 100
 
 
 class AudioBufferEOF(Exception):
@@ -194,9 +211,13 @@ class AudioBuffer:
         self._release_task: asyncio.Task[None] | None = None
         # whether this buffer may give up its audio while nobody reads it; None means never
         self.may_release: Callable[[AudioBuffer], bool] | None = None
-        # the queue and the queue item this buffer was made for, if any
+        # the queue this buffer was made for, if any
         self.queue_id: str | None = None
-        self.queue_item_id: str | None = None
+        # seconds of audio the whole item has, as an earlier stream measured or its source
+        # reports, once the source has been opened and when that length can be trusted
+        self.source_duration: float | None = None
+        # whether ffmpeg read a length from the source, be it one it estimated
+        self.source_length_read = False
 
     # -- Properties --
 
@@ -341,9 +362,7 @@ class AudioBuffer:
         :param seek_position_ms: Starting position in milliseconds.
         :param exact_seek: Preserve millisecond precision instead of quantizing to 100 ms.
         """
-        if not exact_seek:
-            # align regular user seeks to 100ms steps to avoid rounding issues
-            seek_position_ms = (seek_position_ms // 100) * 100
+        seek_position_ms = read_position_ms(seek_position_ms, exact_seek)
         chunk_number = seek_position_ms // 1000
         # handle fractional seek: trim leading samples from the first chunk
         fractional_ms = seek_position_ms % 1000
@@ -610,7 +629,7 @@ class AudioBuffer:
                     and provider.max_concurrent_streams is not None
                     and not provider.has_available_stream_slot
                 )
-                if must_release_slot or time.time() - existing_buffer._last_access_time > 30:
+                if must_release_slot:
                     await asyncio.shield(existing_buffer.clear())
                 else:
                     # nothing reads it through the stream details any more; a consumer
@@ -1108,9 +1127,8 @@ def _new_buffer(
     # attach analyze jobs for ahead-of-time processing
     # skip AudioSource and SoundEffect — they should not feed the long-running analyzer flow
     # (radio still runs analysis; the analyzer caps it at 10 minutes)
-    if seek_position_ms == 0 and streamdetails.media_type not in (
-        MediaType.AUDIO_SOURCE,
-        MediaType.SOUND_EFFECT,
+    if streamdetails.media_type not in (MediaType.AUDIO_SOURCE, MediaType.SOUND_EFFECT) and (
+        seek_position_ms == 0 or streamdetails.media_type in ANALYZED_FROM_ANY_POSITION
     ):
         # audio analysis providers (loudness, beat tracking, key detection, etc.).
         # Fire-and-forget: analysis setup — including a possible model (re)load — must never
@@ -1198,7 +1216,7 @@ async def _probe_source_format(
             try:
                 async with asyncio.timeout(AUDIO_PROBE_TIMEOUT):
                     input_path = (await mass.streams.audio.get_hls_substream(input_path)).path
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - the source just stays unprobed
                 LOGGER.debug("Unable to resolve HLS substream of %s: %s", streamdetails.uri, err)
                 return
         try:

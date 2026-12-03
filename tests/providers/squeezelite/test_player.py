@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -25,13 +24,12 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
-from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
-    CONF_PREFER_WAV_FOR_LIVE_SOURCES,
-)
+from music_assistant.constants import PlaybackQuality
+from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
 from music_assistant.providers.squeezelite.constants import (
     CONF_ENTRY_DISPLAY,
     CONF_ENTRY_VISUALIZATION,
+    CONF_STORED_POWER,
     CONF_STORED_VOLUME,
     DEFAULT_PLAYER_VOLUME,
     REPEATMODE_MAP,
@@ -43,25 +41,24 @@ from tests.common import use_real_create_task
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry
 
+# KB a second of a plain tone in FLAC at 44.1 kHz, 16 bit, stereo
+PLAIN_TONE_FLAC_KB_PER_SECOND = 15
 
-async def test_squeezelite_prefers_wav_for_live_sources_by_default() -> None:
+
+def test_squeezelite_plays_live_sources_as_wav_by_default() -> None:
     """Squeezelite players default to the known-compatible low-latency WAV path."""
-
-    async def _no_library_items(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
-        return
-        yield  # pragma: no cover - makes this an async generator
-
     player = SqueezelitePlayer.__new__(SqueezelitePlayer)
-    player.mass = mass = MagicMock()
-    mass.music.playlists.iter_library_items = _no_library_items
-    mass.music.radio.iter_library_items = _no_library_items
+    player._config = MagicMock(get_value=MagicMock(return_value=None))
+    player._sample_rates = (44100, 48000)
 
-    entries = await player.get_config_entries()
-    entry = next(entry for entry in entries if entry.key == CONF_PREFER_WAV_FOR_LIVE_SOURCES)
+    assert player.output_codec_for(MediaType.AUDIO_SOURCE) == ContentType.WAV
 
-    assert (
-        entry.default_value == CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED.default_value
-    )
+
+def test_a_player_defaults_to_lossless_uncompressed() -> None:
+    """A player the user picked no playback quality for is streamed lossless, uncompressed."""
+    player = SqueezelitePlayer.__new__(SqueezelitePlayer)
+
+    assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
 
 def _player_with_mocked_mass() -> tuple[SqueezelitePlayer, MagicMock]:
@@ -80,7 +77,7 @@ def _player_with_mocked_mass() -> tuple[SqueezelitePlayer, MagicMock]:
         (MediaType.RADIO, (64, 1)),
         (MediaType.AUDIO_SOURCE, (64, 1)),
         (MediaType.ANNOUNCEMENT, (64, 1)),
-        (MediaType.TRACK, (200, 20)),
+        (MediaType.TRACK, (64, 20)),
     ],
 )
 async def test_live_streams_start_on_a_smaller_buffer(
@@ -105,6 +102,23 @@ async def test_live_streams_start_on_a_smaller_buffer(
     for play_call in slimplayer.play_url.call_args_list:
         thresholds = (play_call.kwargs["stream_threshold"], play_call.kwargs["output_threshold"])
         assert thresholds == expected
+
+
+async def test_a_quiet_track_fills_the_stream_buffer_from_its_head_start() -> None:
+    """A player can start on the audio a stream hands over at once, also for a quiet track."""
+    player, mass = _player_with_mocked_mass()
+    mass.player_queues.get.return_value = None
+    player.client = slimplayer = MagicMock()
+    slimplayer.play_url = AsyncMock()
+
+    await player._handle_play_url_for_slimplayer(
+        url="http://127.0.0.1:8097/stream.flac",
+        media=PlayerMedia(uri="fake://x", media_type=MediaType.TRACK, source_id="queue_1"),
+    )
+
+    stream_threshold_kb = slimplayer.play_url.call_args.kwargs["stream_threshold"]
+    head_start = STREAM_HEAD_START[PacingProfile.BUFFERED]
+    assert stream_threshold_kb <= head_start * PLAIN_TONE_FLAC_KB_PER_SECOND
 
 
 @pytest.mark.parametrize(
@@ -158,32 +172,51 @@ async def test_play_url_mime_type_follows_the_url_extension(url: str, expected: 
 
 
 @pytest.mark.parametrize(
-    ("url", "duration"),
+    ("media_type", "duration", "stream_duration", "expected"),
     [
-        ("http://127.0.0.1:8097/single/s1/queue_1/q2/p1.flac", 4),
-        ("http://127.0.0.1:8097/flow/s1/queue_1/q2/p1.flac", 198),
+        (MediaType.TRACK, 198, 4, 198),
+        (MediaType.TRACK, None, 4, 4),
+        (MediaType.RADIO, None, None, None),
+        (MediaType.TRACK, 198.0, 4.0, 198),
+        (MediaType.TRACK, 198.6, 4.4, 199),
+        (MediaType.TRACK, None, 4.4, 4),
     ],
-    ids=["single_item", "flow"],
+    ids=[
+        "track_after_a_seek",
+        "stream_length_only",
+        "radio",
+        "whole_number_as_float",
+        "fraction",
+        "fraction_of_stream_length",
+    ],
 )
-async def test_only_a_single_item_stream_gets_the_seconds_left_after_a_seek(
-    url: str, duration: int
+async def test_a_stream_gets_the_whole_tracks_duration_also_after_a_seek(
+    media_type: MediaType,
+    duration: float | None,
+    stream_duration: float | None,
+    expected: int | None,
 ) -> None:
-    """A flow stream carries on into the next track."""
+    """The position reported is the one in the track, so the duration is the track's."""
     player, mass = _player_with_mocked_mass()
     mass.player_queues.get.return_value = None
     player.client = slimplayer = MagicMock()
     slimplayer.play_url = AsyncMock()
     media = PlayerMedia(
         uri="fake://x",
-        media_type=MediaType.TRACK,
+        media_type=media_type,
         source_id="queue_1",
-        duration=198,
-        stream_duration=4,
+        duration=duration,
+        stream_duration=stream_duration,
     )
 
-    await player._handle_play_url_for_slimplayer(url=url, media=media)
+    await player._handle_play_url_for_slimplayer(
+        url="http://127.0.0.1:8097/single/s1/queue_1/q2/p1.flac", media=media
+    )
 
-    assert slimplayer.play_url.call_args.kwargs["metadata"]["duration"] == duration
+    told = slimplayer.play_url.call_args.kwargs["metadata"]["duration"]
+    assert told == expected
+    # slimproto takes whole seconds
+    assert type(told) is type(expected)
 
 
 async def test_play_media_resets_elapsed_anchor() -> None:
@@ -242,6 +275,8 @@ def _player_for_volume_restore(
     player, mass = _player_with_mocked_mass()
     player._provider = MagicMock(mass=mass, instance_id="squeezelite_1")
     player.logger = MagicMock()
+    # no power control, so these tests leave the power state alone
+    player._attr_supported_features = set()
     player.client = MagicMock(player_id="p1", muted=False, volume_level=20)
     player.client.stop = AsyncMock()
     player.client.mute = AsyncMock()
@@ -334,6 +369,120 @@ async def test_volume_changed_on_the_player_is_stored() -> None:
         mass.config.set_protocol_value.assert_called_once()
 
 
+def _connecting_player(
+    features: set[PlayerFeature], saved_power: bool | None = None
+) -> tuple[SqueezelitePlayer, MagicMock]:
+    """
+    Return a connecting player whose stored config values are mocked.
+
+    :param features: The supported features of the player.
+    :param saved_power: The power state stored for the player, None when none is stored.
+    """
+    player, mass = _player_with_mocked_mass()
+    stored: dict[str, object] = {CONF_STORED_VOLUME: 50}
+    if saved_power is not None:
+        stored[CONF_STORED_POWER] = saved_power
+    mass.config.get_protocol_value.side_effect = lambda _pid, key, default=None: stored.get(
+        key, default
+    )
+    mass.config.set_protocol_value.side_effect = lambda _pid, key, value: stored.update(
+        {key: value}
+    )
+    client = MagicMock(
+        player_id="p1",
+        connected=True,
+        powered=False,
+        state=SlimPlayerState.STOPPED,
+        current_media=None,
+        device_model="Squeezebox",
+        device_type="touch",
+        device_address="127.0.0.1",
+        volume_level=50,
+        muted=False,
+    )
+    client.name = "Kitchen"
+    client.stop = AsyncMock()
+    client.power = AsyncMock()
+    player.client = client
+    mass.players.register = AsyncMock()
+    mass.players.cmd_power = AsyncMock()
+    player.logger = MagicMock()
+    player._attr_supported_features = features
+    return player, mass
+
+
+def _saved_power_states(mass: MagicMock) -> list[object]:
+    """Return the power states stored, in order."""
+    return [
+        args[2]
+        for args, _kwargs in mass.config.set_protocol_value.call_args_list
+        if args[1] == CONF_STORED_POWER
+    ]
+
+
+@pytest.mark.parametrize("saved_power", [True, False, None])
+async def test_setting_up_a_player_sends_no_power_command(saved_power: bool | None) -> None:
+    """The player connected in its saved power state already, so setup leaves it as it is."""
+    player, mass = _connecting_player({PlayerFeature.POWER}, saved_power)
+    await player.setup()
+    cast("MagicMock", player.client).power.assert_not_awaited()
+    # Music Assistant's power command would also run its auto play
+    mass.players.cmd_power.assert_not_awaited()
+    mass.player_queues.resume.assert_not_called()
+    mass.players.register.assert_awaited_once_with(player)
+    assert player._power_tracking
+
+
+async def test_a_player_without_power_control_is_not_powered_on() -> None:
+    """Only players that can be powered are asked to, or have a state to restore."""
+    player, _ = _connecting_player(set(), saved_power=True)
+    await player.setup()
+    cast("MagicMock", player.client).power.assert_not_awaited()
+    assert not player._power_tracking
+
+
+async def test_the_power_state_is_saved_when_it_changes_after_connecting() -> None:
+    """Switching a connected player on or off is remembered for the next connection."""
+    player, mass = _connecting_player({PlayerFeature.POWER}, saved_power=True)
+    await player.setup()
+    for powered in (True, False):
+        cast("MagicMock", player.client).powered = powered
+        player.update_attributes()
+    assert _saved_power_states(mass) == [True, False]
+
+
+async def test_an_unchanged_power_state_is_not_saved_again() -> None:
+    """Every player event updates the attributes, but only a change is written."""
+    player, mass = _connecting_player({PlayerFeature.POWER}, saved_power=True)
+    await player.setup()
+    for _ in range(3):
+        player.update_attributes()
+    assert _saved_power_states(mass) == []
+
+
+async def test_the_state_a_player_starts_with_is_not_saved_over_the_remembered_one() -> None:
+    """A fresh player object is off until restored; that must not overwrite "on"."""
+    player, mass = _connecting_player({PlayerFeature.POWER}, saved_power=True)
+    # before setup has restored the state, an event arrives with the player off
+    cast("MagicMock", player.client).powered = True
+    player.update_attributes()
+    cast("MagicMock", player.client).powered = False
+    player.update_attributes()
+    assert _saved_power_states(mass) == []
+
+
+async def test_a_disconnected_player_does_not_save_its_power_state() -> None:
+    """When the connection drops the player reports off, which is not a choice to remember."""
+    player, mass = _connecting_player({PlayerFeature.POWER}, saved_power=True)
+    await player.setup()
+    cast("MagicMock", player.client).powered = True
+    player.update_attributes()
+    cast("MagicMock", player.client).powered = False
+    cast("MagicMock", player.client).connected = False
+    player.update_attributes()
+    assert _saved_power_states(mass) == [True]
+
+
 @pytest.mark.parametrize("entry", [CONF_ENTRY_DISPLAY, CONF_ENTRY_VISUALIZATION])
 def test_the_settings_entries_of_a_player_can_be_serialized(entry: ConfigEntry) -> None:
     """The settings page of a player turns its entries into a dict, which a bad default breaks."""
@@ -365,6 +514,35 @@ async def test_the_role_follows_the_device_model(
     assert (PlayerFeature.POWER in player.supported_features) is powered_by_client
     client.stop.assert_awaited_once()
     client.power.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("max_sample_rate", "expected_rates"),
+    [
+        (11025, [8000, 11025]),
+        (32000, [8000, 11025, 12000, 16000, 22050, 24000, 32000]),
+        (44100, [44100]),
+        (96000, [44100, 48000, 88200, 96000]),
+        (384000, [44100, 48000, 88200, 96000, 176400, 192000]),
+    ],
+)
+def test_the_sample_rates_go_up_to_the_max_sample_rate_of_the_player(
+    max_sample_rate: int, expected_rates: list[int]
+) -> None:
+    """
+    A player is offered 44.1 kHz and up to its MaxSampleRate, in 16 and 24 bits.
+
+    A player that cannot play 44.1 kHz is offered the lower rates of slimproto instead.
+    """
+    provider = MagicMock(instance_id="squeezelite")
+    provider.mass.config.get_base_protocol_config.return_value = MagicMock()
+    client = MagicMock(device_model="SqueezeLite", max_sample_rate=max_sample_rate)
+
+    player = SqueezelitePlayer(provider, "aa:bb:cc:dd:ee:ff", client)
+
+    assert player.get_supported_sample_rates() == [
+        (sr, bd) for sr in expected_rates for bd in (16, 24)
+    ]
 
 
 def _connected_player(device_model: str = "SqueezeLite") -> tuple[SqueezelitePlayer, MagicMock]:
@@ -425,7 +603,7 @@ async def test_play_media_plays_the_stream_of_the_player_itself() -> None:
         enqueue=False,
         send_flush=True,
         autostart=False,
-        stream_threshold=200,
+        stream_threshold=64,
         output_threshold=20,
     )
 
@@ -798,6 +976,8 @@ async def test_a_protocol_that_is_removed_takes_its_bridge_client_along() -> Non
 FLAC_96_24 = AudioFormat(content_type=ContentType.FLAC, sample_rate=96000, bit_depth=24)
 MP3_44_16 = AudioFormat(content_type=ContentType.MP3, sample_rate=44100, bit_depth=16)
 QUEUE_ITEM_METADATA = {"title": "One", "source_id": "queue_1", "queue_item_id": "item_1"}
+# a source with no known codec or bitrate, so the tests of the stream format see only that
+UNKNOWN_SOURCE = AudioFormat()
 
 
 def _player_streamed(
@@ -816,6 +996,7 @@ def _player_streamed(
     player.client = MagicMock(player_id="p1", update_metadata=AsyncMock())
     player.client.current_media.metadata = {**QUEUE_ITEM_METADATA, **metadata}
     queue_item = MagicMock()
+    queue_item.streamdetails.audio_format = UNKNOWN_SOURCE
     queue_item.streamdetails.audio_processing = (
         None if outputs is None else AudioProcessingChain(outputs=outputs)
     )
@@ -858,6 +1039,39 @@ async def test_the_player_reports_the_format_it_is_streamed(
     # the whole metadata goes along: the update replaces it
     cast("AsyncMock", player.client.update_metadata).assert_awaited_once_with(
         {**QUEUE_ITEM_METADATA, **quality}
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "quality"),
+    [
+        (
+            AudioFormat(content_type=ContentType.MP3, bit_rate=320),
+            {"type": "mp3", "bitrate": "320kbps"},
+        ),
+        # a container names the codec it holds
+        (
+            AudioFormat(content_type=ContentType.M4A, codec_type=ContentType.AAC, bit_rate=256),
+            {"type": "aac", "bitrate": "256kbps"},
+        ),
+        # a lossless source of no known bitrate
+        (AudioFormat(content_type=ContentType.FLAC), {"type": "flac"}),
+        (UNKNOWN_SOURCE, {}),
+    ],
+    ids=["mp3", "m4a_aac", "flac", "unknown"],
+)
+async def test_the_player_reports_the_codec_and_bitrate_of_the_source(
+    source: AudioFormat, quality: dict[str, str]
+) -> None:
+    """Now Playing shows the codec and bitrate of the source, as on LMS."""
+    player = _player_streamed([AudioOutputDetails(player_ids=["pl_p1"], output_format=FLAC_96_24)])
+    queue_item = player.mass.player_queues.get_item("queue_1", "item_1")
+    cast("MagicMock", queue_item).streamdetails.audio_format = source
+
+    await _report_update(player)
+
+    cast("AsyncMock", player.client.update_metadata).assert_awaited_once_with(
+        {**QUEUE_ITEM_METADATA, "samplerate": "96000", "samplesize": "24", **quality}
     )
 
 
