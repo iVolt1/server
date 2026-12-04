@@ -99,3 +99,7 @@ DEFAULT_PLAYER_VOLUME = 25
 DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_BIT_DEPTH = 24
 DEFAULT_HARDWARE_VOLUME_CEILING = 85
+
+# A round of pair writes normally blocks for a few ms; this long means the card stalled
+WRITE_STALL_SECONDS = 1.0
+MAX_STALL_KICKS = 3

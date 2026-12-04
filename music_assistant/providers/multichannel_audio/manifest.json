@@ -8,5 +8,6 @@
   "documentation": "",
   "builtin": false,
   "allow_disable": true,
+  "multi_instance": true,
   "stage": "experimental"
 }

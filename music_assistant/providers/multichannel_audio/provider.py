@@ -166,7 +166,6 @@ class MultiChannelAudioProvider(PlayerProvider):
 
         layout = str(self.config.get_value(CONF_MULTICHANNEL_LAYOUT) or MULTICHANNEL_LAYOUT_51)
         channels = MULTICHANNEL_CHANNELS[layout]
-        player_id = get_player_uuid(sink_name)
         channel_map = str(self.config.get_value(CONF_CHANNEL_MAP) or "flac")
         custom_map = str(self.config.get_value(CONF_CUSTOM_CHANNEL_MAP) or "")
 
@@ -186,7 +185,11 @@ class MultiChannelAudioProvider(PlayerProvider):
         if all(pair_sink_names.values()):
             card_name = "configured"
             self.logger.info("Using configured pair sinks: %s", pair_sink_names)
+            # Instances can share a surround sink with other pair sinks, so the ID
+            # includes them; with auto-detected pairs it stays the one from the sink.
+            player_id = get_player_uuid("|".join([sink_name, *pair_sink_names.values()]))
         else:
+            player_id = get_player_uuid(sink_name)
             pair_sink_names = {}
             # Auto-detect the stereo pair sink prefix from PA remap sinks.
             card_name = await self.mass.loop.run_in_executor(
@@ -202,11 +205,19 @@ class MultiChannelAudioProvider(PlayerProvider):
             return
         self.logger.info("Auto-detected stereo pair sink prefix: %s", card_name)
 
+        if self.mass.players.get_protocol(player_id):
+            self.logger.error(
+                "Another Multichannel Audio instance already has a player for sink %s "
+                "with these pair sinks — skipping player registration",
+                sink_name,
+            )
+            return
+
         self._player = MultiChannelPlayer(
             provider=self,
             player_id=player_id,
             card_name=card_name,
-            display_name=f"Multichannel Audio ({layout})",
+            display_name=self.config.name or f"Multichannel Audio ({layout})",
             channels=channels,
             layout=layout,
             sample_rate=sample_rate,

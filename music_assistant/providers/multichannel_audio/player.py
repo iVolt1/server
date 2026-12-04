@@ -29,11 +29,14 @@ from .constants import (
     CACHE_CATEGORY_PREV_STATE,
     CHANNEL_MAP_CUSTOM,
     CHANNEL_MAP_FLAC,
+    CONF_PA_SINK_NAME,
     DEFAULT_HARDWARE_VOLUME_CEILING,
     DEFAULT_PLAYER_VOLUME,
     DEVICE_UUID_NAMESPACE,
+    MAX_STALL_KICKS,
     PAIR_INDICES_BY_MAP,
     VOLUME_CONTROL_SOFTWARE,
+    WRITE_STALL_SECONDS,
 )
 
 if TYPE_CHECKING:
@@ -256,6 +259,15 @@ class MultiChannelPlayer(PlayerProtocol):
                     file_path = sd.path
                     source_channels = sd.audio_format.channels
                     seek_position = float(sd.seek_position or 0)
+                    if sd.duration and seek_position >= sd.duration:
+                        # a resume at or past the end (the track already played out)
+                        # would play nothing: start the file from the beginning
+                        self.logger.debug(
+                            "Seek %.1fs is at or past the end (%ss); starting from 0",
+                            seek_position,
+                            sd.duration,
+                        )
+                        seek_position = 0.0
         except Exception as err:  # noqa: BLE001 - fall back to MA's stream URL
             self.logger.debug("Could not read streamdetails: %s", err)
         if file_path:
@@ -373,11 +385,12 @@ class MultiChannelPlayer(PlayerProtocol):
         if source_channels == 0:
             source_channels = self.channels
 
-        # MA delivers s32le at hardware sample rate
+        # ffmpeg always delivers s32le at the sink's rate: volume and demux work on
+        # int32 samples, and each pair is converted to the sink's own bit depth on write
         output_format = AudioFormat(
-            content_type=ContentType.from_bit_depth(self.bit_depth),
+            content_type=ContentType.PCM_S32LE,
             sample_rate=self.sample_rate,
-            bit_depth=self.bit_depth,
+            bit_depth=32,
             channels=source_channels,
         )
         self.logger.debug(
@@ -508,9 +521,10 @@ class MultiChannelPlayer(PlayerProtocol):
                         list(streams.keys()),
                         source_channels,
                     )
-                await self.mass.loop.run_in_executor(
+                write = self.mass.loop.run_in_executor(
                     None, self._demux_and_write_all, pcm, streams, is_float, source_channels
                 )
+                await self._await_write(write)
                 if not clock_started and streams:
                     # elapsed is reported relative to the start of this stream (the queue
                     # adds the item's seek_position itself). The first write is only heard
@@ -562,7 +576,6 @@ class MultiChannelPlayer(PlayerProtocol):
         streams: dict[str, PASimpleStream],
         is_float: bool,
         source_channels: int,
-        source_bit_depth: int = 32,
     ) -> None:
         """
         Demux interleaved PCM and write each pair to its PA sink sequentially.
@@ -570,11 +583,10 @@ class MultiChannelPlayer(PlayerProtocol):
         PA buffers are sized to absorb the full chunk so each write returns
         immediately. Sequential writes keep all sinks frame-aligned.
 
-        :param pcm_data: Interleaved multichannel PCM bytes (s32le, s16le, or f32).
+        :param pcm_data: Interleaved multichannel PCM bytes (s32le or f32).
         :param streams: Map of sink_name -> open PASimpleStream.
         :param is_float: True if pcm_data is float32.
         :param source_channels: Channel count in pcm_data.
-        :param source_bit_depth: Bit depth of pcm_data (16, 24, or 32).
         """
         channels = source_channels if source_channels > 0 else self.channels
         if is_float:
@@ -590,11 +602,12 @@ class MultiChannelPlayer(PlayerProtocol):
                     continue
                 pair = np.column_stack((samples[:, left_idx], samples[:, right_idx]))
                 streams[sink_name].write(
-                    np.clip(pair * 2147483647.0, -2147483648, 2147483647).astype(np.int32).tobytes()
+                    self._to_sink_format(
+                        np.clip(pair * 2147483647.0, -2147483648, 2147483647).astype(np.int32)
+                    )
                 )
         else:
-            dtype = np.int16 if source_bit_depth == 16 else np.int32
-            samples = np.frombuffer(pcm_data, dtype=dtype)
+            samples = np.frombuffer(pcm_data, dtype=np.int32)
             num_frames = len(samples) // channels
             if num_frames == 0:
                 return
@@ -616,13 +629,7 @@ class MultiChannelPlayer(PlayerProtocol):
                         len(pair),
                         int(np.abs(pair).max()),
                     )
-                if source_bit_depth == 16:
-                    streams[sink_name].write((pair.astype(np.int32) << 16).tobytes())
-                elif source_bit_depth == 24:
-                    pair_bytes = pair.view(np.uint8).reshape(-1, 4)[:, 1:].tobytes()
-                    streams[sink_name].write(pair_bytes)
-                else:
-                    streams[sink_name].write(pair.tobytes())
+                streams[sink_name].write(self._to_sink_format(pair))
 
     async def _stop_playback(self) -> None:
         """Cancel and await the playback task if running."""
@@ -654,3 +661,43 @@ class MultiChannelPlayer(PlayerProtocol):
             provider=self.provider_id,
             category=CACHE_CATEGORY_PREV_STATE,
         )
+
+    def _to_sink_format(self, pair: np.ndarray) -> bytes:
+        """
+        Convert an int32 stereo pair to the sample format of the PA sinks.
+
+        :param pair: Array of int32 samples, shaped (frames, 2).
+        """
+        if self.bit_depth == 16:
+            return (pair >> 16).astype("<i2").tobytes()
+        if self.bit_depth == 24:
+            # packed s24le: the three high bytes of each little-endian int32 sample
+            return pair.astype("<i4").view(np.uint8).reshape(-1, 4)[:, 1:].tobytes()
+        return pair.astype("<i4").tobytes()
+
+    async def _await_write(self, write: asyncio.Future[None]) -> None:
+        """
+        Wait for one round of pair writes, restarting a stalled sound card if needed.
+
+        A write blocks only until PA has room, which takes a few ms. When it blocks for
+        WRITE_STALL_SECONDS the card has stopped playing out (the snd_ctxfi DMA stall), so
+        the master sink is suspended and resumed, as running pactl by hand clears it.
+
+        :param write: The executor future of the writes.
+        """
+        from .pa_simple import suspend_resume_sink  # noqa: PLC0415
+
+        for attempt in range(1, MAX_STALL_KICKS + 1):
+            done, _ = await asyncio.wait({write}, timeout=WRITE_STALL_SECONDS)
+            if done:
+                break
+            master = str(self.provider.config.get_value(CONF_PA_SINK_NAME) or "")
+            self.logger.warning(
+                "Writes to PulseAudio stalled for %.0fs; suspending and resuming %s (%d/%d)",
+                WRITE_STALL_SECONDS,
+                master,
+                attempt,
+                MAX_STALL_KICKS,
+            )
+            await self.mass.loop.run_in_executor(None, suspend_resume_sink, master)
+        await write

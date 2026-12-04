@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import os
 import threading
@@ -233,6 +232,38 @@ class PASimpleStream:
         self.close()
 
 
+def suspend_resume_sink(sink_name: str) -> bool:
+    """
+    Suspend and resume a PulseAudio sink, which restarts its hardware stream.
+
+    Clears a sound card whose DMA has stalled (seen with snd_ctxfi) while the sink still
+    reports RUNNING. Returns True when both pactl calls succeeded.
+
+    :param sink_name: Name of the (ALSA) sink to restart.
+    """
+    import shutil  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    pactl_bin = shutil.which("pactl")
+    if not pactl_bin or not sink_name:
+        return False
+    env = dict(os.environ)
+    pulse_server = _get_pulse_server()
+    if pulse_server:
+        env["PULSE_SERVER"] = pulse_server
+    for state in ("1", "0"):
+        result = subprocess.run(  # noqa: S603
+            [pactl_bin, "suspend-sink", sink_name, state],
+            capture_output=True,
+            timeout=5,
+            env=env,
+            check=False,
+        )
+        if result.returncode != 0:
+            return False
+    return True
+
+
 def enumerate_pa_sinks() -> list[dict[str, Any]]:
     """
     Enumerate stereo-capable PulseAudio sinks via pactl JSON output.
@@ -256,26 +287,11 @@ def enumerate_pa_sinks() -> list[dict[str, Any]]:
     import shutil  # noqa: PLC0415
     import subprocess  # noqa: PLC0415
 
-    # Locate pactl — prefer bundled binary, fall back to system
-    bundled = str(Path(__file__).parent / "bin" / "pactl")
-    if Path(bundled).is_file():
-        if not os.access(bundled, os.X_OK):
-            with contextlib.suppress(OSError):
-                Path(bundled).chmod(0o755)
-    if Path(bundled).is_file() and os.access(bundled, os.X_OK):
-        pactl_bin = bundled
-    elif path := shutil.which("pactl"):
-        pactl_bin = path
-    else:
-        raise FileNotFoundError(
-            "pactl not found — bundled binary missing and pulseaudio-utils not installed"
-        )
+    pactl_bin = shutil.which("pactl")
+    if not pactl_bin:
+        raise FileNotFoundError("pactl not found — pulseaudio-utils not installed")
 
-    # Build environment with bundled lib dir and PULSE_SERVER
-    lib_dir = os.path.join(os.path.dirname(__file__), "bin", "lib")
-    existing_ld = os.environ.get("LD_LIBRARY_PATH", "")
-    ld_path = f"{lib_dir}:{existing_ld}" if existing_ld else lib_dir
-    env = {**os.environ, "LD_LIBRARY_PATH": ld_path}
+    env = dict(os.environ)
     pulse_server = _get_pulse_server()
     if pulse_server:
         env["PULSE_SERVER"] = pulse_server
